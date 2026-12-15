@@ -36,7 +36,10 @@ ROTATE_TRIES = 3    # 每条死出口的 rotate-exit 次数
 CREATE_TRIES = 20   # 每条死出口最多建几次新候选
 LOCK_STALE = 1500   # 锁超过这个秒数视为上次被杀留下的
 COUNTRIES = [
-    "cl", "hk", "tw", "ro", "tt", "be", "dz", "br", "mx", "ar", "pe", "co", "ph", "vn",
+    # 2026-12-15 本机实测（免费 URnetwork，1 client）：co 最常落到 Telmex Colombia
+    # （住宅 ISP，/theos 200）；cl/tw 连续多次全是机房 ASN（Lumina/LSHIY）。
+    # co 放最前并重复，其余国家作兜底。
+    "co", "co", "co", "cl", "tw", "mx", "dz", "co", "cl", "tw", "mx", "co", "ph", "vn",
     "th", "id", "in", "pk", "ng", "ke", "eg", "ma", "tn", "bg", "rs", "si", "sk", "pl",
     "hu", "lt", "lv", "ee", "fi", "se", "no", "dk", "nl", "pt", "gr", "il", "ae", "sa",
     "tr", "ua", "kz", "jp", "kr", "sg", "my", "au", "nz", "us", "ca", "gb", "de", "fr",
@@ -177,9 +180,22 @@ def write_pool(urls):
     """原子写池文件；写不了只记日志（下一轮再试，不中断本轮）。"""
     tmp = POOLFILE + ".tmp"
     try:
+        # 保留原文件的属主/权限：本脚本以 root 运行，而网关可能以非 root（如 ubuntu）
+        # 运行；固定 chmod 0600 会让网关下次 mtime 热重载时读不到池文件（2026-12-15 实测）。
+        mode, owner = 0o644, None
+        try:
+            st = os.stat(POOLFILE)
+            mode, owner = st.st_mode & 0o777, (st.st_uid, st.st_gid)
+        except OSError:
+            pass
         with open(tmp, "w", encoding="utf-8") as f:
             f.write("\n".join(urls) + "\n")
-        os.chmod(tmp, 0o600)
+        os.chmod(tmp, mode)
+        if owner is not None:
+            try:
+                os.chown(tmp, owner[0], owner[1])
+            except OSError:
+                pass
         os.replace(tmp, POOLFILE)
         return True
     except OSError as e:
@@ -197,8 +213,8 @@ def create_exit(avoid=None):
     """新建一条共享隧道并预筛；返回 (url, client_id) 或 None。
     avoid 里是池子已在用的出口 IP（空串表示这次取不到，不参与比较）。"""
     for i in range(CREATE_TRIES):
-        # 从 COUNTRIES[0] 开始取（cl 在首位）：2026-12-13 实测只有 cl 住宅对端干净，
-        # us / gb 等一律 not_available；原先按时间取模轮转，20 次里撞不到几次 cl。
+        # 免费 URnetwork 计划只有 1 个 active proxy，每次新建落到的出口 IP 在
+        # 「同国不同对端」之间抽奖；COUNTRIES 已把命中率最高的 co 排在前面。
         cc = COUNTRIES[i % len(COUNTRIES)]
         r = ur_api(
             "/network/auth-client",
@@ -256,7 +272,17 @@ def try_replace(url, ids):
                 return True
             log("    rotate", i + 1, err[:50])
     # 第二招：新建候选，走网关复验（避开池里其它出口已用的 IP）
-    cand = create_exit({exit_ip(u) for u in read_pool() if ekey(u) != ekey(url)} - {""})
+    avoid = {exit_ip(u) for u in read_pool() if ekey(u) != ekey(url)} - {""}
+    cand = create_exit(avoid)
+    if not cand:
+        # 免费 URnetwork 计划只允许 1 个 active proxy：死出口自己占着唯一的槽位，
+        # 不先删它就永远「建不了：client 上限」，自愈会静默失效（2026-12-15 实测）。
+        dead_clients = [c[0] for c in ur_clients() if ekey(c[2]) == ekey(url) and not foreign(c[1])]
+        if dead_clients:
+            log("    释放死出口的 client 槽位", len(dead_clients))
+            ur_api("/network/remove-clients", {"client_ids": dead_clients})
+            time.sleep(2)
+            cand = create_exit(avoid)
     if cand:
         new_url, cid = cand
         pool = read_pool()
